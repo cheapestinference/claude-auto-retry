@@ -151,6 +151,9 @@ export function buildTmuxInnerCmd(launcherPath, args, env = process.env, envFile
 }
 
 async function launchInteractive(args, passthrough) {
+  // Mark the parent before spawning. Reconcile can still recognize this invocation
+  // after the CLI rewrites its argv or the user changes the config mid-session.
+  if (passthrough) process.title = 'car-passthrough';
   const bin = findTargetBinary();
   const pane = passthrough ? null : getCurrentPane();
 
@@ -293,10 +296,7 @@ async function launchPrintMode(args, config) {
 // Session creation carries NO environment: the env crosses via the snapshot file (#68),
 // which also makes the tmux version irrelevant here — `-e` (3.2+) and the inline-export
 // fallback (< 3.2) are both gone, and with them the whole class of "tmux rejects this
-// env NAME" launch failures (#58). A server started fresh by this invocation still
-// inherits the full launching env the normal Unix way (execFileSync passes process.env),
-// so the pane's fallback shell keeps working; a pre-existing server's stale env only
-// ever reaches that fallback shell, never claude itself.
+// env NAME" launch failures (#58).
 export function buildNewSessionArgs(sessionName, innerCmd) {
   return ['new-session', '-d', '-s', sessionName, innerCmd];
 }
@@ -336,25 +336,31 @@ async function createTmuxSession(args) {
 
   const innerCmd = buildTmuxInnerCmd(launcherPath, args, process.env, envFile);
 
+  // A cold server inherits the client's environment for all future windows.
+  // Keep these invocation-specific values in the snapshot for this pane only.
+  const tmuxEnv = { ...process.env };
+  delete tmuxEnv.CLAUDE_AUTO_RETRY_BIN;
+  delete tmuxEnv.CLAUDE_AUTO_RETRY_ACTIVE;
+
   try {
     // stderr: 'pipe' (not the default parent mirror) so a retried transient attempt
     // doesn't print "server exited unexpectedly" on a launch that then succeeds; on
     // real failure Node folds the captured stderr into err.message, printed below.
     await retryTransientServerError(() =>
-      execFileSync('tmux', buildNewSessionArgs(sessionName, innerCmd), { stdio: ['pipe', 'pipe', 'pipe'] }));
+      execFileSync('tmux', buildNewSessionArgs(sessionName, innerCmd), { env: tmuxEnv, stdio: 'pipe' }));
 
     // Best-effort: enable mouse mode (scroll, copy-mode, pane/window click) and
     // vi-style copy-mode keys on the session's first window. Requires tmux >= 2.1;
     // wrapped so an older tmux that rejects these options doesn't fail the whole
     // session creation.
     try {
-      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mouse', 'on'));
-      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mode-keys', 'vi'));
+      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mouse', 'on'), { env: tmuxEnv });
+      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mode-keys', 'vi'), { env: tmuxEnv });
     } catch { /* old tmux without these options — skip silently */ }
 
     // Attach to the session
     const attachResult = spawn('tmux', ['attach-session', '-t', sessionName], {
-      stdio: 'inherit',
+      env: tmuxEnv, stdio: 'inherit',
     });
 
     return new Promise((resolve) => {

@@ -150,8 +150,6 @@ export const DEFAULT_CONFIG = {
   nativeDeferSeconds: 180,
 };
 
-const CONFIG_PATH = join(homedir(), '.claude-auto-retry.json');
-
 function validNumber(val, min, fallback) {
   return typeof val === 'number' && Number.isFinite(val) && val >= min ? val : fallback;
 }
@@ -269,7 +267,8 @@ function validate(cfg) {
   return cfg;
 }
 
-export async function loadConfig(path = CONFIG_PATH) {
+// The inner launcher may restore HOME from a tmux snapshot after module import.
+export async function loadConfig(path = join(homedir(), '.claude-auto-retry.json')) {
   try {
     const raw = await readFile(path, 'utf-8');
     return validate({ ...DEFAULT_CONFIG, ...JSON.parse(raw) });

@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { writeFile, unlink, readFile, mkdtemp, rm } from 'node:fs/promises';
 import {
   parsePanes, parseProcesses, parseRunningMonitors, planReconcile, runningFromPgrep,
@@ -350,6 +350,56 @@ describe('planReconcile', () => {
     ];
     const { arm } = planReconcile({ panes, processes, running: new Map() });
     assert.deepEqual(arm, [{ pane: '%1', pid: 200 }]);
+  });
+
+  it('skips passthrough commands for direct, node and launcher targets (#94)', () => {
+    const plan = (comm, args, launcherArgs, passthroughSubcommands = ['auth']) => {
+      const processes = [{ pid: 100, ppid: 1, stat: 'Ss', comm: 'bash' }];
+      if (launcherArgs) processes.push({ pid: 150, ppid: 100, stat: 'Sl', comm: 'node', args: launcherArgs });
+      processes.push({ pid: 200, ppid: launcherArgs ? 150 : 100, stat: 'Sl+', comm, args });
+      return planReconcile({
+        panes: [{ pane: '%1', panePid: 100 }], processes, running: new Map(), passthroughSubcommands,
+      }).arm;
+    };
+    const launcher = 'node /opt/car/src/launcher.js';
+    assert.deepEqual(plan('claude', 'claude auth login'), []);
+    assert.deepEqual(plan('node', 'node -r pre.js /bin/claude auth -p'), []);
+    assert.deepEqual(plan('claude', 'claude auth login', launcher), []);
+    assert.deepEqual(plan('node', 'node /bin/wrap claude auth -p', launcher), []);
+    assert.deepEqual(plan('node', 'node /claude-code/cli.js auth claude', launcher), []);
+    // The CLI may replace its argv with just "claude".
+    assert.deepEqual(plan('claude', 'claude', launcher + ' auth login'), []);
+    const armed = [{ pane: '%1', pid: 200 }];
+    for (const args of ['claude --resume auth', 'claude authentic', 'claude Auth', 'claude explain auth']) {
+      assert.deepEqual(plan('claude', args, launcher), armed);
+    }
+    assert.deepEqual(plan('claude', 'claude auth login', launcher, []), armed);
+  });
+
+  it('uses config and live launcher markers in a timer-style dry run (#94)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'car-reconcile-'));
+    try {
+      const stub = (name, body) => writeFile(join(dir, name), '#!/bin/sh\n' + body, { mode: 0o755 });
+      await writeFile(join(dir, '.claude-auto-retry.json'), '{"passthroughSubcommands":["auth"]}');
+      await stub('tmux', 'echo "%1 100"; echo "%2 200"; echo "%3 300"');
+      await stub('pgrep', 'exit 1');
+      // A passthrough launcher remains recognizable after a config change, even
+      // through an intermediate wrapper and a CLI that overwrote its own args.
+      await stub('ps', `echo '100 1 Ss bash bash
+101 100 Sl+ claude claude auth login
+200 1 Sl car-passthrough car-passthrough
+201 200 Sl node node /bin/wrap
+202 201 Sl+ claude claude
+300 1 Ss bash bash
+301 300 Sl+ claude claude --resume'`);
+      const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+        import { reconcile } from ${JSON.stringify(RECONCILE_URL)};
+        console.log(JSON.stringify((await reconcile({ dryRun: true })).armed));
+      `], { env: { HOME: dir, PATH: dir }, encoding: 'utf8' });
+      assert.deepEqual(JSON.parse(output), [{ pane: '%3', pid: 301 }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   // --- Finding 8: a `claude -p` (print mode) pane must NOT get a send-keys monitor — the

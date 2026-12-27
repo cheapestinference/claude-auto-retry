@@ -85,6 +85,42 @@ describe('target CLI (#94)', () => {
     }
   });
 
+  it('keeps the target and active flag out of later windows on a cold tmux server', () => {
+    const server = mkdtempSync(join(dir, 'server-'));
+    const wrapper = readFileSync(new URL('../src/wrapper.sh', import.meta.url), 'utf8');
+    writeFileSync(join(server, 'wrapper'), wrapper.replaceAll('__LAUNCHER_PATH__', launcher));
+    writeFileSync(join(server, 'alternate'), '#!/bin/sh\necho alternate\n', { mode: 0o755 });
+    // A cold server inherits new-session's env. Run the pane command in a subshell,
+    // then start a second window from the same server env, without an env snapshot.
+    writeFileSync(join(server, 'tmux'), `#!/bin/sh
+      [ "$1" = new-session ] || exit 0
+      export TMUX=stub
+      /bin/sh -c "$5" > "$HOME/first" || exit 1
+      echo "$CLAUDE_AUTO_RETRY_ACTIVE" > "$HOME/active"
+      bash -c 'source "$HOME/wrapper"; claude -p check' > "$HOME/second"
+    `, { mode: 0o755 });
+    const result = run([], {
+      HOME: server, PATH: `${server}:${env.PATH}:/usr/bin:/bin`, SHELL: '/bin/false',
+      CLAUDE_AUTO_RETRY_BIN: 'alternate', CLAUDE_AUTO_RETRY_ACTIVE: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(server, 'first'), 'utf8'), 'alternate\n');
+    assert.equal(readFileSync(join(server, 'second'), 'utf8'), 'default\n');
+    assert.equal(readFileSync(join(server, 'active'), 'utf8'), '\n');
+  });
+
+  it('loads config from the restored HOME instead of the server HOME', () => {
+    const stale = mkdtempSync(join(dir, 'stale-'));
+    writeFileSync(join(stale, '.claude-auto-retry.json'), '{"passthroughSubcommands":["chat"]}');
+    const snap = writeEnvSnapshot({ ...env, CLAUDE_AUTO_RETRY_LAUNCH_WRAPPER: 'prefix' }, dir);
+    const result = run(['chat'], {
+      HOME: stale, TMUX: 'stub', CLAUDE_AUTO_RETRY_INNER_TARGET: 'default', CLAUDE_AUTO_RETRY_ENV_FILE: snap,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'default\n');
+    assert.match(result.stderr, /wrapped/);
+  });
+
   it('never runs a different program when the pane cannot restore the target', () => {
     for (const target of [undefined, bin]) {
       const outer = { SHELL: '/bin/false', CLAUDE_AUTO_RETRY_BIN: target };
