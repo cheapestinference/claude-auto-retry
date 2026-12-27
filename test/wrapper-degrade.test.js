@@ -29,6 +29,7 @@ describe('wrapper.sh degrades when the launcher no longer exists (#65)', () => {
   function cleanEnv() {
     const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
     delete env.CLAUDE_AUTO_RETRY_ACTIVE;
+    delete env.CLAUDE_AUTO_RETRY_BIN;
     return env;
   }
 
@@ -52,5 +53,17 @@ describe('wrapper.sh degrades when the launcher no longer exists (#65)', () => {
       env: cleanEnv(),
     }).toString();
     assert.match(out, /VIA-LAUNCHER --resume/);
+  });
+
+  it('uses the literal target and arguments for a nested invocation (#94)', async () => {
+    const bin = join(dir, "agent's CLI $(echo oops)");
+    await writeFile(bin, '#!/bin/sh\nprintf "<%s>" "$@"\n', { mode: 0o755 });
+    const rc = join(dir, 'rc-nested.sh');
+    await writeFile(rc, template.replace(/__LAUNCHER_PATH__/g, rc));
+    const out = execFileSync('bash', ['-c', 'source "$0"; claude "$@"', rc, 'a b', '$(echo oops)', ''], {
+      env: { ...cleanEnv(), CLAUDE_AUTO_RETRY_ACTIVE: '1', CLAUDE_AUTO_RETRY_BIN: bin },
+      encoding: 'utf-8',
+    });
+    assert.equal(out, '<a b><$(echo oops)><>');
   });
 });

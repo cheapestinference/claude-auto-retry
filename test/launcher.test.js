@@ -1,14 +1,113 @@
-import { describe, it } from 'node:test';
+import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, statSync, existsSync, readdirSync, utimesSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   resolveLaunchCommand, buildTmuxInnerCmd, buildNewSessionArgs,
   writeEnvSnapshot, writeEnvSnapshotSafe, applyEnvSnapshot, consumeEnvSnapshot, sweepStaleEnvSnapshots,
   chooseLaunchMode, isTransientTmuxServerError, retryTransientServerError,
 } from '../src/launcher.js';
+
+describe('target CLI (#94)', () => {
+  const launcher = fileURLToPath(new URL('../src/launcher.js', import.meta.url));
+  const args = ['two words', '', "it's literal", '$(echo oops); $HOME *'];
+  let dir, env, bin;
+  before(() => {
+    dir = mkdtempSync(join(tmpdir(), 'car-target-'));
+    // Only stubs and node on PATH. Never call a real CLI or tmux server.
+    env = { HOME: dir, PATH: `${dir}:${dirname(process.execPath)}` };
+    bin = join(dir, "agent's CLI $(echo oops)");
+    const stub = `#!/usr/bin/env node
+      let input = '';
+      process.stdin.setEncoding('utf8').on('data', chunk => input += chunk);
+      process.stdin.on('end', () => {
+        console.log(JSON.stringify({ args: process.argv.slice(2), input, pane: process.env.CLAUDE_AUTO_RETRY_PANE }));
+      });
+      process.exitCode = 17;
+    `;
+    writeFileSync(bin, stub, { mode: 0o755 });
+    writeFileSync(join(dir, 'agent'), stub, { mode: 0o755 });
+    writeFileSync(join(dir, 'claude'), '#!/bin/sh\necho default\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'tmux'), '#!/bin/sh\nexit 99\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'prefix'), '#!/bin/sh\necho wrapped >&2\nexec "$@"\n', { mode: 0o755 });
+    writeFileSync(join(dir, '.claude-auto-retry.json'), JSON.stringify({
+      passthroughSubcommands: ['auth'], customPatterns: ['auth'], marginSeconds: 0, maxRetries: 1,
+    }));
+  });
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  function run(argv, vars) {
+    return spawnSync(process.execPath, [launcher, ...argv], {
+      env: { ...env, ...vars }, input: 'piped input', encoding: 'utf-8', timeout: 5000,
+    });
+  }
+
+  it('keeps a literal executable path and argv intact through an interactive wrapper', () => {
+    const result = run(args, {
+      CLAUDE_AUTO_RETRY_BIN: bin, CLAUDE_AUTO_RETRY_NO_TMUX: '1', CLAUDE_AUTO_RETRY_LAUNCH_WRAPPER: 'prefix',
+    });
+    assert.equal(result.status, 17, result.stderr);
+    assert.match(result.stderr, /wrapped/);
+    assert.deepEqual(JSON.parse(result.stdout), { args, input: 'piped input' });
+  });
+
+  it('uses PATH in print mode and preserves stdin, arguments and exit code', () => {
+    const result = run(['--print', ...args], { CLAUDE_AUTO_RETRY_BIN: 'agent' });
+    assert.equal(result.status, 17, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { args: ['--print', ...args], input: 'piped input' });
+  });
+
+  it('passes a configured subcommand straight through, even with -p or a pane', () => {
+    for (const vars of [{}, { TMUX: 'stub', TMUX_PANE: '%7' }]) {
+      const argv = ['auth', '-p', ...args];
+      const result = run(argv, { ...vars, CLAUDE_AUTO_RETRY_BIN: bin, CLAUDE_AUTO_RETRY_LAUNCH_WRAPPER: 'prefix' });
+      assert.equal(result.status, 17, result.stderr);
+      assert.equal(result.stderr, '');
+      assert.deepEqual(JSON.parse(result.stdout), { args: argv, input: 'piped input' });
+    }
+  });
+
+  it('uses the launching shell target even when the tmux server has a stale one', () => {
+    for (const target of [undefined, bin]) {
+      const outer = { ...env, CLAUDE_AUTO_RETRY_BIN: target, SHELL: '/bin/false' };
+      const snap = writeEnvSnapshot(outer, dir);
+      const cmd = buildTmuxInnerCmd(launcher, args, outer, snap);
+      assert.ok(!cmd.includes(bin));
+      const result = spawnSync('/bin/sh', ['-c', cmd], {
+        env: { ...env, TMUX: 'stub', CLAUDE_AUTO_RETRY_BIN: 'missing' }, input: 'piped input', encoding: 'utf-8',
+      });
+      assert.equal(result.stderr, '');
+      if (target) assert.deepEqual(JSON.parse(result.stdout), { args, input: 'piped input' });
+      else assert.equal(result.stdout, 'default\n');
+    }
+  });
+
+  it('never runs a different program when the pane cannot restore the target', () => {
+    for (const target of [undefined, bin]) {
+      const outer = { SHELL: '/bin/false', CLAUDE_AUTO_RETRY_BIN: target };
+      const cmd = buildTmuxInnerCmd(launcher, [], outer, join(dir, 'missing.json'));
+      const result = spawnSync('/bin/sh', ['-c', cmd], {
+        env: { ...env, TMUX: 'stub', CLAUDE_AUTO_RETRY_BIN: 'agent' }, encoding: 'utf-8',
+      });
+      if (target) {
+        assert.match(result.stderr, /CLAUDE_AUTO_RETRY_BIN/);
+        assert.equal(result.stdout, '');
+      } else {
+        assert.equal(result.stdout, 'default\n');
+      }
+    }
+  });
+
+  it('uses claude for a blank override and never silently substitutes it for a missing target', () => {
+    assert.equal(run(['-p'], { CLAUDE_AUTO_RETRY_BIN: '   ' }).stdout, 'default\n');
+    const result = run(['-p'], { CLAUDE_AUTO_RETRY_BIN: 'no-such-target' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /no-such-target/);
+  });
+});
 
 describe('resolveLaunchCommand', () => {
   it('spawns claude directly when no wrapper is set', () => {
@@ -293,6 +392,12 @@ describe('buildTmuxInnerCmd', () => {
 });
 
 describe('chooseLaunchMode (#69 escape hatch)', () => {
+  it('only passes through an exact first argument, never a prompt word or prefix', () => {
+    assert.equal(chooseLaunchMode(['auth'], {}), 'tmux-session');
+    assert.equal(chooseLaunchMode(['auth'], {}, ['auth']), 'passthrough');
+    assert.equal(chooseLaunchMode(['authentic'], {}, ['auth']), 'tmux-session');
+    assert.equal(chooseLaunchMode(['--resume', 'auth'], {}, ['auth']), 'tmux-session');
+  });
   it('print mode wins regardless of environment', () => {
     assert.equal(chooseLaunchMode(['-p', 'hi'], { TMUX: 'x' }), 'print');
     assert.equal(chooseLaunchMode(['--print'], {}), 'print');

@@ -97,6 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reset already in the past means the limit cleared — retry now rather than a year later.
 
 ### Added
+- **Configurable target CLI (#94).** Set `CLAUDE_AUTO_RETRY_BIN` for interactive and
+  print runs. Use `passthroughSubcommands` to skip wrapping selected commands and
+  `foregroundCommands` to match exact executable names in the tmux fallback.
+  The default target remains `claude`.
 - **A session Claude Code winds down near the 5-hour limit is nudged back to work (#78).**
   At ~95% of the window Claude Code injects a checkpoint instruction into the model's
   context and prints "⏺ Approaching your 5-hour usage limit — Claude will wrap up the

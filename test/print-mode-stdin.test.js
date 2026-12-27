@@ -1,7 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, chmod, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, copyFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,7 @@ describe('print-mode retry re-feeds piped stdin', () => {
       '#!/bin/sh',
       `n=$(cat "${dir}/count" 2>/dev/null || echo 0)`,
       `n=$((n+1)); echo $n > "${dir}/count"`,
+      'echo "${0##*/}" >> "$HOME/targets"',
       'input=$(cat)',
       'if [ "$n" = "1" ]; then',
       '  echo "rate limit"',
@@ -46,6 +47,7 @@ describe('print-mode retry re-feeds piped stdin', () => {
     const { spawn } = await import('node:child_process');
     const env = { ...process.env, HOME: join(dir, 'home'), PATH: `${dir}:${process.env.PATH}` };
     delete env.CLAUDE_AUTO_RETRY_ACTIVE;
+    delete env.CLAUDE_AUTO_RETRY_BIN;
     await writeFile(join(dir, 'count'), '1');   // stub claude answers normally (run 2 shape)
     const child = spawn(process.execPath, [join(REPO_ROOT, 'src', 'launcher.js'), '-p', 'go'],
       { env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -58,12 +60,21 @@ describe('print-mode retry re-feeds piped stdin', () => {
     assert.equal(result, 0);
   });
 
-  it('the retry attempt receives the original piped prompt', () => {
-    const env = { ...process.env, HOME: join(dir, 'home'), PATH: `${dir}:${process.env.PATH}` };
-    delete env.CLAUDE_AUTO_RETRY_ACTIVE;   // dev boxes running inside a wrapped session
-    const out = execFileSync(process.execPath, [join(REPO_ROOT, 'src', 'launcher.js'), '-p', 'go'], {
-      env, input: 'the important prompt', encoding: 'utf-8', timeout: 30_000,
+  for (const target of ['claude', 'another CLI']) {
+    it(`the retry attempt for ${target} receives the original piped prompt`, async () => {
+      const env = { HOME: join(dir, 'home'), PATH: `${dir}:${process.env.PATH}` };
+      if (target !== 'claude') {
+        env.CLAUDE_AUTO_RETRY_BIN = join(dir, target);
+        await copyFile(join(dir, 'claude'), env.CLAUDE_AUTO_RETRY_BIN);
+      }
+      await writeFile(join(dir, 'count'), '0');
+      await writeFile(join(env.HOME, 'targets'), '');
+      const out = execFileSync(process.execPath, [join(REPO_ROOT, 'src', 'launcher.js'), '-p', 'go'], {
+        env, input: 'the important prompt', encoding: 'utf-8', timeout: 30_000,
+      });
+      assert.equal(await readFile(join(dir, 'count'), 'utf-8'), '2\n');
+      assert.equal(await readFile(join(env.HOME, 'targets'), 'utf-8'), `${target}\n${target}\n`);
+      assert.match(out, /GOT:\[the important prompt\]/);
     });
-    assert.match(out, /GOT:\[the important prompt\]/);
-  });
+  }
 });
