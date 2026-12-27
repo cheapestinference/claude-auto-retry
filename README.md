@@ -256,9 +256,43 @@ Optional. Create `~/.claude-auto-retry.json`:
 | `nativeDeferSeconds` | `180` | Extra wait (seconds) on top of reset + margin when native auto-continue's `Continuing automatically at … · esc to cancel` line is visible, so the native continue goes first. `0` = no defer |
 | `retryMessage` | `"Continue where..."` | Message sent to Claude on retry |
 | `customPatterns` | `[]` | Additional regex patterns to detect rate limits |
+| `passthroughSubcommands` | `[]` | First arguments that run the target directly |
+| `foregroundCommands` | `node`, `claude`, `npx`, `tsx`, `bun`, `deno` | Fallback command names when the monitored PID cannot be confirmed in the foreground |
 | `nativeStaleReset` | `{ "enabled": true, "maxRetries": 2, "retryDelaySeconds": 3 }` | Press Enter on native auto-continue's stale "Press enter to continue" — see [Native stale-reset nudge](#native-stale-reset-nudge) |
 
 All fields optional. Invalid values fall back to defaults automatically.
+
+### Target CLI
+
+The installed shell function is still called `claude`. To launch another TUI with the
+same monitor, set `CLAUDE_AUTO_RETRY_BIN` for that invocation. Supply one executable
+name on `PATH` or a path, with any arguments passed separately. Unset or blank uses
+`claude`. The target also applies to print mode and its retries.
+
+```sh
+CLAUDE_AUTO_RETRY_BIN=my-agent claude
+CLAUDE_AUTO_RETRY_BIN=my-agent claude auth login
+```
+
+For example, add these settings to `~/.claude-auto-retry.json` to recognize the
+agent's quota message and let its authentication command run directly:
+
+```json
+{
+  "customPatterns": ["Quota exhausted"],
+  "passthroughSubcommands": ["auth"],
+  "foregroundCommands": ["my-agent", "claude", "node"]
+}
+```
+
+- An exact, case-sensitive first argument in `passthroughSubcommands` skips tmux,
+  monitoring, retries and the launch wrapper, even if a later flag is `-p` or `--print`.
+- The monitor checks the foreground PID first. A nonempty `foregroundCommands` list
+  replaces the built-in fallback matches with exact, case-insensitive executable
+  basenames. Include the runtime name if tmux reports it. These settings apply to
+  all sessions using this config.
+- Built-in Claude patterns still apply. The optional `overload.relaunchCommand`
+  remains `claude --continue` unless configured separately.
 
 ### Launch wrapper
 
@@ -272,7 +306,7 @@ export CLAUDE_AUTO_RETRY_LAUNCH_WRAPPER="caffeinate -i"
 ```
 
 Generic (not macOS-specific — e.g. `nice`, `chrt …` work too). Unset or blank spawns
-`claude` directly, unchanged.
+the target directly.
 
 ### Session lifetime
 
@@ -717,9 +751,11 @@ sessions get a monitor. Two commands restore and maintain full coverage:
 - **`reconcile`** re-arms a monitor for every live tmux pane running `claude` that isn't
   already covered. It maps each `claude` to its pane from live process state, keeps one
   monitor per pane (idempotent — safe to run anytime, and a single-instance lock stops an
-  overlapping manual+timer run from double-arming), and handles tmux pane-id reuse. Print-
-  mode sessions (`claude -p`) are skipped, and a `claude` that doesn't set its process
-  title to `claude` (a bare `node` shebang) isn't detected — use the wrapper for those.
+  overlapping manual+timer run from double-arming), and handles tmux pane-id reuse.
+  It skips print mode and configured passthrough subcommands. For commands started
+  outside the wrapper, detection depends on the arguments visible in `ps`.
+  Recovery looks for Claude processes, so a custom target with another executable
+  name may need to be restarted manually if its monitor exits.
   Run it after a crash, or use `--dry-run` to see what it would do.
 - **`install-timer`** wires `reconcile` to a timer that runs every 5 minutes, so a
   monitor that dies is re-armed within one interval — coverage self-heals with no manual

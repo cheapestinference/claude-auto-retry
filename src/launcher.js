@@ -14,7 +14,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const MONITOR_PATH = join(__dirname, 'monitor.js');
 
-function findClaudeBinary() {
+function findTargetBinary() {
+  // One literal path or PATH entry. Leave spaces and shell characters intact for spawn.
+  const bin = process.env.CLAUDE_AUTO_RETRY_BIN;
+  if (bin?.trim()) return bin;
   try {
     return execFileSync('which', ['claude'], { encoding: 'utf-8' }).trim();
   } catch {
@@ -28,13 +31,13 @@ function isPrintMode(args) {
 
 // Optional launch wrapper. Set CLAUDE_AUTO_RETRY_LAUNCH_WRAPPER to a prefix command
 // (e.g. "caffeinate -i" on macOS to keep the machine awake, or "nice", "chrt …") and it is
-// prepended to the claude invocation: `<wrapper> <claudeBin> <args…>`. Generic — not tied to
-// any one OS; unset/blank spawns claude directly (unchanged default). (#47)
-export function resolveLaunchCommand(claudeBin, args, env = process.env) {
+// prepended to the target invocation: `<wrapper> <bin> <args…>`. Generic — not tied to
+// any one OS; unset/blank spawns the target directly (unchanged default). (#47)
+export function resolveLaunchCommand(bin, args, env = process.env) {
   const wrapper = (env.CLAUDE_AUTO_RETRY_LAUNCH_WRAPPER || '').trim();
-  if (!wrapper) return { cmd: claudeBin, cmdArgs: args };
+  if (!wrapper) return { cmd: bin, cmdArgs: args };
   const toks = wrapper.split(/\s+/);
-  return { cmd: toks[0], cmdArgs: [...toks.slice(1), claudeBin, ...args] };
+  return { cmd: toks[0], cmdArgs: [...toks.slice(1), bin, ...args] };
 }
 
 function shellEscape(s) {
@@ -138,20 +141,25 @@ export function buildTmuxInnerCmd(launcherPath, args, env = process.env, envFile
   const escapedArgs = args.map(a => shellEscape(a)).join(' ');
   const shell = env.SHELL || 'bash';
   const envPtr = envFilePath ? `CLAUDE_AUTO_RETRY_ENV_FILE=${shellEscape(envFilePath)} ` : '';
-  const launch = `${envPtr}CLAUDE_AUTO_RETRY_ACTIVE=1 ${shellEscape(process.execPath)} ${escapedLauncher} ${escapedArgs}`;
+  // Only signal whether the snapshot must contain a target. Keep the path off tmux's argv.
+  const target = env.CLAUDE_AUTO_RETRY_BIN?.trim() ? 'custom' : 'default';
+  const launch = `${envPtr}CLAUDE_AUTO_RETRY_INNER_TARGET=${target} CLAUDE_AUTO_RETRY_ACTIVE=1 ${shellEscape(process.execPath)} ${escapedLauncher} ${escapedArgs}`;
   if (env.CLAUDE_AUTO_RETRY_KEEP_SHELL) {
     return `${launch}; exec ${shellEscape(shell)}`;
   }
   return `${launch}; rc=$?; [ "$rc" -ne 0 ] && exec ${shellEscape(shell)}; exit "$rc"`;
 }
 
-async function launchInteractive(args) {
-  const claudeBin = findClaudeBinary();
-  const pane = getCurrentPane();
+async function launchInteractive(args, passthrough) {
+  // Mark the parent before spawning. Reconcile can still recognize this invocation
+  // after the CLI rewrites its argv or the user changes the config mid-session.
+  if (passthrough) process.title = 'car-passthrough';
+  const bin = findTargetBinary();
+  const pane = passthrough ? null : getCurrentPane();
 
   // CLAUDE_AUTO_RETRY_PANE is inherited by claude's child processes — notably the
   // StopFailure hook, which writes a pane-keyed event marker the monitor consumes.
-  const { cmd, cmdArgs } = resolveLaunchCommand(claudeBin, args);
+  const { cmd, cmdArgs } = passthrough ? { cmd: bin, cmdArgs: args } : resolveLaunchCommand(bin, args);
   const claude = spawn(cmd, cmdArgs, {
     stdio: 'inherit',
     env: { ...process.env, CLAUDE_AUTO_RETRY_ACTIVE: '1', ...(pane ? { CLAUDE_AUTO_RETRY_PANE: pane } : {}) },
@@ -160,7 +168,7 @@ async function launchInteractive(args) {
   // Check spawn succeeded before using PID
   if (claude.pid == null) {
     claude.on('error', (err) => {
-      process.stderr.write(`[claude-auto-retry] Failed to start claude: ${err.message}\n`);
+      process.stderr.write(`[claude-auto-retry] Failed to start ${bin}: ${err.message}\n`);
     });
     return new Promise((resolve) => {
       claude.on('exit', (code) => resolve(code ?? 1));
@@ -216,9 +224,8 @@ export function readStdinWithGrace(stream, graceMs) {
   });
 }
 
-async function launchPrintMode(args) {
-  const claudeBin = findClaudeBinary();
-  const config = await loadConfig();
+async function launchPrintMode(args, config) {
+  const bin = findTargetBinary();
   let retries = 0;
 
   // A piped prompt (`cat doc.md | claude -p`) is read to EOF by the FIRST attempt when
@@ -239,7 +246,7 @@ async function launchPrintMode(args) {
     const result = await new Promise((resolve) => {
       const chunks = [];
       const errChunks = [];
-      const claude = spawn(claudeBin, args, {
+      const claude = spawn(bin, args, {
         stdio: [stdinBuf ? 'pipe' : 'inherit', 'pipe', 'pipe'],
         env: { ...process.env, CLAUDE_AUTO_RETRY_ACTIVE: '1' },
       });
@@ -289,10 +296,7 @@ async function launchPrintMode(args) {
 // Session creation carries NO environment: the env crosses via the snapshot file (#68),
 // which also makes the tmux version irrelevant here — `-e` (3.2+) and the inline-export
 // fallback (< 3.2) are both gone, and with them the whole class of "tmux rejects this
-// env NAME" launch failures (#58). A server started fresh by this invocation still
-// inherits the full launching env the normal Unix way (execFileSync passes process.env),
-// so the pane's fallback shell keeps working; a pre-existing server's stale env only
-// ever reaches that fallback shell, never claude itself.
+// env NAME" launch failures (#58).
 export function buildNewSessionArgs(sessionName, innerCmd) {
   return ['new-session', '-d', '-s', sessionName, innerCmd];
 }
@@ -332,25 +336,31 @@ async function createTmuxSession(args) {
 
   const innerCmd = buildTmuxInnerCmd(launcherPath, args, process.env, envFile);
 
+  // A cold server inherits the client's environment for all future windows.
+  // Keep these invocation-specific values in the snapshot for this pane only.
+  const tmuxEnv = { ...process.env };
+  delete tmuxEnv.CLAUDE_AUTO_RETRY_BIN;
+  delete tmuxEnv.CLAUDE_AUTO_RETRY_ACTIVE;
+
   try {
     // stderr: 'pipe' (not the default parent mirror) so a retried transient attempt
     // doesn't print "server exited unexpectedly" on a launch that then succeeds; on
     // real failure Node folds the captured stderr into err.message, printed below.
     await retryTransientServerError(() =>
-      execFileSync('tmux', buildNewSessionArgs(sessionName, innerCmd), { stdio: ['pipe', 'pipe', 'pipe'] }));
+      execFileSync('tmux', buildNewSessionArgs(sessionName, innerCmd), { env: tmuxEnv, stdio: 'pipe' }));
 
     // Best-effort: enable mouse mode (scroll, copy-mode, pane/window click) and
     // vi-style copy-mode keys on the session's first window. Requires tmux >= 2.1;
     // wrapped so an older tmux that rejects these options doesn't fail the whole
     // session creation.
     try {
-      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mouse', 'on'));
-      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mode-keys', 'vi'));
+      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mouse', 'on'), { env: tmuxEnv });
+      execFileSync('tmux', buildSetWindowOptionArgs(`${sessionName}:0`, 'mode-keys', 'vi'), { env: tmuxEnv });
     } catch { /* old tmux without these options — skip silently */ }
 
     // Attach to the session
     const attachResult = spawn('tmux', ['attach-session', '-t', sessionName], {
-      stdio: 'inherit',
+      env: tmuxEnv, stdio: 'inherit',
     });
 
     return new Promise((resolve) => {
@@ -371,7 +381,9 @@ async function createTmuxSession(args) {
 // tmux session (#69). Explicit opt-out rather than auto-detection — the nested session
 // is what the monitor drives, so skipping it trades auto-retry away, and that trade is
 // the user's to make.
-export function chooseLaunchMode(args, env = process.env) {
+export function chooseLaunchMode(args, env = process.env, passthroughSubcommands = []) {
+  // A subcommand owns all its flags, including any -p/--print of its own.
+  if (passthroughSubcommands.includes(args[0])) return 'passthrough';
   if (isPrintMode(args)) return 'print';
   if (env.TMUX || env.CLAUDE_AUTO_RETRY_NO_TMUX) return 'interactive';
   return 'tmux-session';
@@ -385,14 +397,26 @@ if (isDirectRun) {
 
   // Inside the pane: adopt the launching shell's environment before anything reads it
   // (config load, claude spawn, monitor fork all inherit from here).
+  // A pre-existing tmux server may have a stale target. Never use it, even if
+  // the snapshot is missing. An explicit override must not silently run claude.
+  const innerTarget = process.env.CLAUDE_AUTO_RETRY_INNER_TARGET;
+  if (innerTarget) {
+    delete process.env.CLAUDE_AUTO_RETRY_INNER_TARGET;
+    delete process.env.CLAUDE_AUTO_RETRY_BIN;
+  }
   consumeEnvSnapshot(process.env);
+  if (innerTarget === 'custom' && !process.env.CLAUDE_AUTO_RETRY_BIN?.trim()) {
+    process.stderr.write('[claude-auto-retry] Failed to restore CLAUDE_AUTO_RETRY_BIN from the environment snapshot.\n');
+    process.exit(1);
+  }
 
-  const mode = chooseLaunchMode(args);
+  const config = await loadConfig();
+  const mode = chooseLaunchMode(args, process.env, config.passthroughSubcommands);
   let exitCode;
   if (mode === 'print') {
-    exitCode = await launchPrintMode(args);
-  } else if (mode === 'interactive') {
-    exitCode = await launchInteractive(args);
+    exitCode = await launchPrintMode(args, config);
+  } else if (mode === 'interactive' || mode === 'passthrough') {
+    exitCode = await launchInteractive(args, mode === 'passthrough');
   } else {
     exitCode = await createTmuxSession(args);
   }

@@ -15,6 +15,7 @@ import { readFile, writeFile, unlink, link, mkdir, appendFile } from 'node:fs/pr
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
+import { loadConfig } from './config.js';
 
 const execFile = promisify(execFileCb);
 const MONITOR_PATH = join(dirname(fileURLToPath(import.meta.url)), 'monitor.js');
@@ -253,9 +254,8 @@ function isNodeClaudeCli(p) {
   const s = nodeScript(p.args);
   return s !== '' && (baseName(s) === 'claude' || /claude-code\/(?:.*\/)?cli\.(?:js|mjs|cjs)$/.test(s));
 }
-// Our own launcher (`node …/src/launcher.js`). It only ever wraps a claude session, so its
-// presence in a pane is a zero-false-positive marker — used to reach an agent wrapper that
-// embeds claude (e.g. `happier claude`, comm "node") which no comm/script check would find.
+// A launcher can embed claude in an agent wrapper (e.g. "happier claude").
+// Verify the child separately because the target executable is configurable.
 function isLauncher(p) {
   return p.comm === 'node' && baseName(nodeScript(p.args)) === 'launcher.js';
 }
@@ -264,29 +264,19 @@ function isLauncher(p) {
 function isMonitorProc(p) {
   return p.comm === 'node' && baseName(nodeScript(p.args)) === 'monitor.js';
 }
-// The claude-relative arg string, so isPrintMode (which skips arg[0] = the command) sees
-// the same shape for a node-launched claude as for a bare `claude …`: drop "node <script>".
+// Normalize the Node CLI and launcher to "claude <args>" for the same checks
+// as a direct invocation, skipping Node flags and the script path.
 function claudeArgs(p) {
-  if (p.comm === CLAUDE_COMM) return p.args;
   const toks = (p.args || '').trim().split(/\s+/);
   return ['claude', ...toks.slice(nodeScriptIndex(toks) + 1)].join(' '); // fake cmd token + real args
 }
-// For an agent wrapper that names claude as a subcommand (`node …/happier claude -p`), the
-// claude args begin AFTER the "claude" token — so isPrintMode sees the -p that follows it,
-// which claudeArgs (stopping at the wrapper's first positional) would miss. Empty if no
-// claude token is present (then the caller falls back to claudeArgs / errs toward arming).
+// Agent wrappers name claude as a subcommand, e.g. "node …/happier claude -p".
 function wrapperClaudeArgs(args) {
   const toks = (args || '').trim().split(/\s+/);
   const i = toks.findIndex(t => baseName(t) === CLAUDE_COMM);
   return i === -1 ? '' : ['claude', ...toks.slice(i + 1)].join(' ');
 }
-// Verify a launcher's child is actually claude before arming it — don't blindly trust the
-// "launcher only ever wraps claude" invariant. It counts as claude if it is claude itself
-// (comm/argv0), the node-launched CLI, or an agent wrapper that names claude as a token.
-function looksLikeClaude(p) {
-  if (isClaudeProc(p) || isNodeClaudeCli(p)) return true;
-  return (p.args || '').trim().split(/\s+/).some(t => baseName(t) === CLAUDE_COMM);
-}
+// Passthrough matches only the first argument, even if a later flag is -p.
 // Print mode: `claude -p` / `claude --print` produces piped/scripted output, never an
 // interactive TUI. The wrapper never arms a monitor there; reconcile must skip it too, or
 // retry text would be injected into that output (Finding 8). Only treat -p/--print as print
@@ -295,9 +285,10 @@ function looksLikeClaude(p) {
 // mode and left silently unmonitored. (ps strips quotes, so this is a heuristic: a
 // value-taking flag before -p, e.g. `claude --model x -p`, is the rare miss — which errs
 // toward arming a monitor, the safe direction, not toward an invisible session.)
-function isPrintMode(args) {
+function skipMonitoring(args, passthroughSubcommands) {
   if (!args) return false;
   const toks = args.trim().split(/\s+/);
+  if (passthroughSubcommands.includes(toks[1])) return true;
   for (let i = 1; i < toks.length; i++) {          // skip toks[0] = the command ("claude")
     const t = toks[i];
     if (t === '-p' || t === '--print' || t.startsWith('--print=')) return true;
@@ -369,9 +360,10 @@ export function runningFromPgrep(err, stdout) {
 }
 
 // Walk pid → ppid chain until we hit a process that is a tmux pane_pid; return that pane.
-function paneForPid(pid, byPid, panePidToPane) {
+function paneForPid(pid, byPid, panePidToPane, ignored) {
   let cur = pid, hops = 0;
   while (cur && cur > 1 && hops < 40) {
+    if (ignored?.has(cur)) return null;
     if (panePidToPane.has(cur)) return panePidToPane.get(cur);
     const proc = byPid.get(cur);
     if (!proc) return null;
@@ -387,7 +379,21 @@ function paneForPid(pid, byPid, panePidToPane) {
 //   3. our launcher wrapping an agent   — target the launcher's spawned child (not the monitor)
 // (1)/(2) are direct; (3) only fills panes with no direct candidate, so a plain
 // launcher→claude chain isn't double-counted (the claude child is already a direct hit).
-export function sessionTargetsByPane(processes, byPid, panePidToPane) {
+export function sessionTargetsByPane(processes, byPid, panePidToPane, passthroughSubcommands = []) {
+  // A CLI can replace its argv with "claude". Exclude the whole subtree of
+  // a marked launcher, even when it is itself pane_pid. Check launcher args
+  // too for platforms where ps does not expose process.title.
+  const ignored = new Set();
+  const launchers = [];
+  for (const p of processes) {
+    if (p.comm === 'car-passthrough' || p.args === 'car-passthrough') {
+      ignored.add(p.pid);
+    } else if (isLauncher(p)) {
+      if (skipMonitoring(claudeArgs(p), passthroughSubcommands)) ignored.add(p.pid);
+      else launchers.push(p);
+    }
+  }
+
   const byPane = new Map();
   const push = (pane, proc) => {
     if (!pane) return;
@@ -400,20 +406,18 @@ export function sessionTargetsByPane(processes, byPid, panePidToPane) {
     const direct = isClaudeProc(p);
     const nodeCli = !direct && isNodeClaudeCli(p);
     if (!direct && !nodeCli) continue;
-    // Print-mode arg shape: a direct claude's own args (isPrintMode skips arg0); a
-    // node-launched one must be normalized ("node <script> …" → "claude …") first.
-    if (isPrintMode(nodeCli ? claudeArgs(p) : p.args)) continue;
-    push(paneForPid(p.pid, byPid, panePidToPane), p);
+    if (skipMonitoring(nodeCli ? claudeArgs(p) : p.args, passthroughSubcommands)) continue;
+    push(paneForPid(p.pid, byPid, panePidToPane, ignored), p);
   }
-  for (const p of processes) {
-    if (!isLauncher(p)) continue;
-    const pane = paneForPid(p.pid, byPid, panePidToPane);
-    if (!pane || byPane.has(pane)) continue;               // a direct candidate already owns it
+  for (const p of launchers) {
+    const pane = paneForPid(p.pid, byPid, panePidToPane, ignored);
+    if (!pane || byPane.has(pane)) continue;
     const child = processes.find(c => c.ppid === p.pid && !isMonitorProc(c));
-    if (!child || !looksLikeClaude(child)) continue;       // verify claude-shaped, don't just trust
-    // Print mode through the wrapper: check the args after the "claude" subcommand token
-    // (a wrapper positional precedes the -p, which claudeArgs alone would stop short of).
-    if (isPrintMode(wrapperClaudeArgs(child.args) || claudeArgs(child))) continue;
+    // Direct targets were already classified above. Reinterpreting their prompt
+    // as wrapper args could re-arm a skipped command containing the word "claude".
+    if (!child || isClaudeProc(child) || isNodeClaudeCli(child)) continue;
+    const args = wrapperClaudeArgs(child.args);
+    if (!args || skipMonitoring(args, passthroughSubcommands)) continue;
     push(pane, child);
   }
   return byPane;
@@ -425,7 +429,7 @@ export function sessionTargetsByPane(processes, byPid, panePidToPane) {
 // resolves to the same pane, prefer the foreground one (stat contains '+').
 //
 // Returns { arm: [{pane, pid, cwdHint?}], skipped: [{pane, pid, reason}] }.
-export function planReconcile({ panes, processes, running, selfPane = null, exclude = [] }) {
+export function planReconcile({ panes, processes, running, selfPane = null, exclude = [], passthroughSubcommands = [] }) {
   const byPid = new Map(processes.map(p => [p.pid, p]));
   const panePidToPane = new Map(panes.map(p => [p.panePid, p.pane]));
   const excluded = new Set(exclude);
@@ -446,8 +450,8 @@ export function planReconcile({ panes, processes, running, selfPane = null, excl
 
   // Every interactive claude session, mapped to its pane (comm 'claude', a macOS
   // full-path/argv0 claude, a node-launched claude CLI, or an agent our launcher wraps),
-  // excluding print-mode sessions.
-  const byPane = sessionTargetsByPane(processes, byPid, panePidToPane);
+  // excluding print and passthrough sessions.
+  const byPane = sessionTargetsByPane(processes, byPid, panePidToPane, passthroughSubcommands);
 
   const arm = [], skipped = [];
   for (const [pane, procs] of byPane) {
@@ -486,6 +490,7 @@ async function gather() {
   try { monOut = (await execFile('pgrep', [PGREP_LIST_FLAG, 'node .*src/monitor\\.js'])).stdout; }
   catch (err) { pgrepErr = err; monOut = err.stdout || ''; }
   return {
+    passthroughSubcommands: (await loadConfig()).passthroughSubcommands,
     panes: parsePanes(panesOut),
     processes: parseProcesses(psOut),
     running: runningFromPgrep(pgrepErr, monOut),  // throws on unverifiable coverage (Finding 2)
@@ -519,12 +524,12 @@ export async function reconcile({ selfPane = process.env.TMUX_PANE || null, dryR
     if (!lock.ok) return { armed: [], skipped: [], dryRun, locked: true };
   }
   try {
-    const { panes, processes, running } = await gather();
+    const state = await gather();
     const exclude = await readExcludeFile();
-    const plan = planReconcile({ panes, processes, running, selfPane, exclude });
+    const plan = planReconcile({ ...state, selfPane, exclude });
     const armed = [];
     if (!dryRun) {
-      const socket = panes.find(p => p.socket)?.socket || null;
+      const socket = state.panes.find(p => p.socket)?.socket || null;
       for (const { pane, pid } of plan.arm) {
         const monitorPid = armMonitor(pane, pid, socket);
         armed.push({ pane, pid, monitorPid });
@@ -540,10 +545,10 @@ export async function reconcile({ selfPane = process.env.TMUX_PANE || null, dryR
 // reconcile uses). Returns the foreground claude's pid, or null.
 export async function claudePidForPane(pane) {
   if (!pane) return null;
-  const { panes, processes } = await gather();
+  const { panes, processes, passthroughSubcommands } = await gather();
   const byPid = new Map(processes.map(p => [p.pid, p]));
   const panePidToPane = new Map(panes.map(p => [p.panePid, p.pane]));
-  const here = sessionTargetsByPane(processes, byPid, panePidToPane).get(pane) || [];
+  const here = sessionTargetsByPane(processes, byPid, panePidToPane, passthroughSubcommands).get(pane) || [];
   if (here.length === 0) return null;
   return (here.find(p => p.stat.includes('+')) ?? here.sort((a, b) => b.pid - a.pid)[0]).pid;
 }

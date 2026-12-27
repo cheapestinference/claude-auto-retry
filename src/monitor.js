@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import { stripAnsi, isRateLimited, findRateLimitMessage, isRateLimitOptionsPrompt, menuWaitTarget, detectOverload, overloadMatch, detectSafeguard, safeguardMatch, detectStreamInterrupted, streamInterruptedMatch, nearLimitWrapUpMatch, staleResetMatch, nativeWaitArmed, isWorking, isInternalRetry, resumedAfterLimit } from './patterns.js';
 import { parseResetTime, calculateWaitMs } from './time-parser.js';
 import { capturePane, sendKeys, sendKey, getPaneCommand, isProcessForeground } from './tmux.js';
@@ -128,17 +129,23 @@ function staleResetFor(stripped, tmuxAdapter, config) {
   return staleResetMatch(stripped, RATE_LIMIT_TAIL_LINES);
 }
 
-// Foreground safety: is claude/node the foreground process (safe to send-keys), or did
-// it exit to a shell / is some other app focused? Returns { ok, fg, isShell }.
+// On macOS pane_current_command may still say "zsh" while the child is foreground.
+// Trust the monitored PID's ps '+' flag first, then fall back to the pane command.
 async function checkForeground(tmuxAdapter, pane, config) {
   const isFg = await tmuxAdapter.isClaudeForeground();
   if (isFg === true) return { ok: true, fg: null, isShell: false };
   const fg = await tmuxAdapter.getPaneCommand(pane);
-  const fgCommands = config.foregroundCommands || DEFAULT_FOREGROUND_COMMANDS;
-  if (fgCommands.some(c => fg.toLowerCase().includes(c))) return { ok: true, fg, isShell: false };
   const lc = (fg || '').toLowerCase();
-  const isShell = lc !== '' && SHELL_COMMANDS.some(s => lc === s || lc.includes(s));
-  return { ok: false, fg, isShell };
+  if (!config.foregroundCommands) {
+    // Preserve the built-in substring checks for existing sessions.
+    const ok = DEFAULT_FOREGROUND_COMMANDS.some(c => lc.includes(c));
+    return { ok, fg, isShell: !ok && SHELL_COMMANDS.some(s => lc.includes(s)) };
+  }
+  // A short custom name can occur in unrelated programs. Require the full basename.
+  const name = basename(lc);
+  const isShell = SHELL_COMMANDS.includes(name.replace(/^-/, ''));
+  const ok = !!name && !isShell && config.foregroundCommands.some(c => name === c.toLowerCase());
+  return { ok, fg, isShell };
 }
 
 // Reset text on screen → the absolute instant to wake up at. One source of truth for the
@@ -473,20 +480,11 @@ export async function processOneTick(state, tmuxAdapter, pane, config, isAlive, 
       return 'max-retries';
     }
 
-    // Primary check: is the Claude process in the foreground process group?
-    // On macOS, pane_current_command reports "zsh" instead of the child process,
-    // so we use `ps -o stat=` to check the '+' (foreground) flag directly.
-    // `true` short-circuits past pane_current_command (fixes macOS).
-    // `false`/`null` falls back to pane_current_command for safety.
-    const isFg = await tmuxAdapter.isClaudeForeground();
-    if (isFg !== true) {
-      const fg = await tmuxAdapter.getPaneCommand(pane);
-      const fgCommands = config.foregroundCommands || DEFAULT_FOREGROUND_COMMANDS;
-      if (!fgCommands.some(c => fg.toLowerCase().includes(c))) {
-        state.waitUntil = Date.now() + (config.pollIntervalSeconds * 1000 * 6);
-        state._lastForeground = fg;
-        return 'skipped-not-claude';
-      }
+    const foreground = await checkForeground(tmuxAdapter, pane, config);
+    if (!foreground.ok) {
+      state.waitUntil = Date.now() + (config.pollIntervalSeconds * 1000 * 6);
+      state._lastForeground = foreground.fg;
+      return 'skipped-not-claude';
     }
 
     // Increment attempts and set cooldown BEFORE sendKeys so that a failure
@@ -566,22 +564,8 @@ export async function processOneTick(state, tmuxAdapter, pane, config, isAlive, 
       return 'overload-gave-up';
     }
 
-    // Foreground safety, reused from the usage path: only act when claude/node is
-    // the foreground process. (See the gating decision in the README.)
-    const isFg = await tmuxAdapter.isClaudeForeground();
-    let foregroundOk = isFg === true;
-    let fg = null;
-    if (!foregroundOk) {
-      fg = await tmuxAdapter.getPaneCommand(pane);
-      const fgCommands = config.foregroundCommands || DEFAULT_FOREGROUND_COMMANDS;
-      foregroundOk = fgCommands.some(c => fg.toLowerCase().includes(c));
-    }
-
-    if (!foregroundOk) {
-      // Distinguish "claude exited to the shell" (error visible above a shell
-      // prompt) from "some other foreground app", for diagnostics + opt-in relaunch.
-      const lc = (fg || '').toLowerCase();
-      const isShell = lc !== '' && SHELL_COMMANDS.some(s => lc === s || lc.includes(s));
+    const { ok, fg, isShell } = await checkForeground(tmuxAdapter, pane, config);
+    if (!ok) {
       state._lastForeground = fg;
       if (isShell && overload.relaunchOnExit) {
         state.overloadAttempts++;

@@ -135,6 +135,7 @@ export const DEFAULT_CONFIG = {
   fallbackWaitHours: 5,
   retryMessage: 'Continue where you left off. The previous attempt was rate limited.',
   customPatterns: [],
+  passthroughSubcommands: [],
   overload: DEFAULT_OVERLOAD,
   safeguard: DEFAULT_SAFEGUARD,
   streamInterrupted: DEFAULT_STREAM_INTERRUPTED,
@@ -148,8 +149,6 @@ export const DEFAULT_CONFIG = {
   // 0 = no defer.
   nativeDeferSeconds: 180,
 };
-
-const CONFIG_PATH = join(homedir(), '.claude-auto-retry.json');
 
 function validNumber(val, min, fallback) {
   return typeof val === 'number' && Number.isFinite(val) && val >= min ? val : fallback;
@@ -235,6 +234,11 @@ const BOUNDED_RETRY_FIELDS = ['patterns', 'maxRetries', 'retryDelaySeconds', 're
 const MESSAGE_NUDGE_FIELDS = ['maxRetries', 'retryMessage'];
 const KEY_NUDGE_FIELDS = ['maxRetries', 'retryDelaySeconds'];
 
+function commandNames(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(c => typeof c === 'string' && c.trim()).map(c => c.trim());
+}
+
 function validate(cfg) {
   cfg.maxRetries = validNumber(cfg.maxRetries, 1, DEFAULT_CONFIG.maxRetries);
   cfg.pollIntervalSeconds = validNumber(cfg.pollIntervalSeconds, 1, DEFAULT_CONFIG.pollIntervalSeconds);
@@ -252,11 +256,9 @@ function validate(cfg) {
       try { new RegExp(p); return true; } catch { return false; }
     });
   }
-  if (cfg.foregroundCommands !== undefined) {
-    if (!Array.isArray(cfg.foregroundCommands) || cfg.foregroundCommands.length === 0) {
-      delete cfg.foregroundCommands;
-    }
-  }
+  cfg.passthroughSubcommands = commandNames(cfg.passthroughSubcommands);
+  cfg.foregroundCommands = commandNames(cfg.foregroundCommands);
+  if (!cfg.foregroundCommands.length) delete cfg.foregroundCommands;
   cfg.overload = validateOverload(cfg.overload);
   cfg.safeguard = validateBlock(cfg.safeguard, DEFAULT_SAFEGUARD, BOUNDED_RETRY_FIELDS);
   cfg.streamInterrupted = validateBlock(cfg.streamInterrupted, DEFAULT_STREAM_INTERRUPTED, BOUNDED_RETRY_FIELDS);
@@ -265,7 +267,8 @@ function validate(cfg) {
   return cfg;
 }
 
-export async function loadConfig(path = CONFIG_PATH) {
+// The inner launcher may restore HOME from a tmux snapshot after module import.
+export async function loadConfig(path = join(homedir(), '.claude-auto-retry.json')) {
   try {
     const raw = await readFile(path, 'utf-8');
     return validate({ ...DEFAULT_CONFIG, ...JSON.parse(raw) });

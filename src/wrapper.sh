@@ -5,11 +5,13 @@
 # token '('" when the rc file is sourced.
 unalias claude 2>/dev/null || true
 claude() {
-  # Degrade to plain claude if already inside a wrapped session, or if the launcher
+  # Run the target directly if already inside a wrapped session, or if the launcher
   # is gone (package removed via `npm uninstall -g` without `claude-auto-retry
   # uninstall` first) — an orphaned wrapper must never break the claude command.
   if [ "${CLAUDE_AUTO_RETRY_ACTIVE}" = "1" ] || [ ! -e "__LAUNCHER_PATH__" ]; then
-    command claude "$@"
+    local _car_bin="${CLAUDE_AUTO_RETRY_BIN:-claude}"
+    if [[ "$_car_bin" != *[![:space:]]* ]]; then _car_bin=claude; fi
+    command -- "$_car_bin" "$@"
     return $?
   fi
   export CLAUDE_AUTO_RETRY_ACTIVE=1

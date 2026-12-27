@@ -10,6 +10,7 @@ describe('DEFAULT_CONFIG', () => {
     assert.equal(DEFAULT_CONFIG.fallbackWaitHours, 5);
     assert.equal(typeof DEFAULT_CONFIG.retryMessage, 'string');
     assert.deepEqual(DEFAULT_CONFIG.customPatterns, []);
+    assert.deepEqual(DEFAULT_CONFIG.passthroughSubcommands, []);
   });
 });
 
@@ -62,6 +63,25 @@ describe('loadConfig', () => {
     try {
       const config = await loadConfig(f);
       assert.deepEqual(config.customPatterns, ["valid"]);
+    } finally { await unlink(f); }
+  });
+  it('keeps only nonblank command names and falls back on invalid lists (#94)', async () => {
+    const { writeFile, unlink } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const f = join(tmpdir(), `car-test-${Date.now()}.json`);
+    try {
+      await writeFile(f, JSON.stringify({
+        passthroughSubcommands: [' auth ', '', null, false, 'List'],
+        foregroundCommands: [null, 42, '', '  ', ' my-agent '],
+      }));
+      const valid = await loadConfig(f);
+      assert.deepEqual(valid.passthroughSubcommands, ['auth', 'List']);
+      assert.deepEqual(valid.foregroundCommands, ['my-agent']);
+      await writeFile(f, JSON.stringify({ passthroughSubcommands: 'auth', foregroundCommands: [' ', 1] }));
+      const invalid = await loadConfig(f);
+      assert.deepEqual(invalid.passthroughSubcommands, []);
+      assert.equal(invalid.foregroundCommands, undefined);
     } finally { await unlink(f); }
   });
   it('rejects negative numbers and falls back to defaults', async () => {

@@ -625,6 +625,37 @@ describe('processOneTick', () => {
     assert.equal(await processOneTick(s, t, '%0', config, () => true), 'retried');
     assert.equal(t._sent.length, 1);
   });
+  it('retries a custom banner on the configured target (#94)', async () => {
+    const config = { ...DEFAULT_CONFIG, customPatterns: ['quota exhausted'], foregroundCommands: ['my-agent'] };
+    const t = mockTmux('Quota exhausted', '/opt/bin/my-agent', null);
+    const s = createMonitorState();
+    assert.equal(await processOneTick(s, t, '%0', config, () => true), 'waiting');
+    s.waitUntil = 0;
+    assert.equal(await processOneTick(s, t, '%0', config, () => true), 'retried');
+    assert.deepEqual(t._sent, [config.retryMessage]);
+  });
+  it('matches configured foreground command names exactly, ignoring case (#94)', async () => {
+    const config = { ...DEFAULT_CONFIG, foregroundCommands: ['My-Agent', 'bash'] };
+    for (const name of ['my-agent', 'other-my-agent', 'node', 'bash', '']) {
+      const t = mockTmux('5-hour limit reached - resets 3pm (UTC)', name, false);
+      const s = createMonitorState();
+      s.status = 'waiting';
+      await processOneTick(s, t, '%0', config, () => true);
+      assert.equal(t._sent.length, name === 'my-agent' ? 1 : 0, name);
+    }
+  });
+  it('uses the same exact allowlist for menu keys and overload messages (#94)', async () => {
+    const config = { ...DEFAULT_CONFIG, foregroundCommands: ['agent'] };
+    for (const content of [MENU_WAIT_FIRST, 'API Error: 529 Overloaded']) {
+      for (const name of ['agent', 'agent-helper']) {
+        const t = mockTmux(content, name, null);
+        const s = createMonitorState();
+        if (content !== MENU_WAIT_FIRST) s.status = 'overload';
+        await processOneTick(s, t, '%0', config, () => true);
+        assert.equal(t._keys.length + t._sent.length, name === 'agent' ? 1 : 0, name);
+      }
+    }
+  });
   it('matches npx in fallback path', async () => {
     const t = mockTmux('5-hour limit reached - resets 3pm (UTC)', 'npx', null);
     const s = createMonitorState();
